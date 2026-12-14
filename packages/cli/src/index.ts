@@ -39,6 +39,9 @@ delete process.env.OSC7577_TOKEN
 // Talon Code: the stored OpenAI and Jev keys go into the environment before anything else starts, so the provider, the
 // background service and every child process see them. Real environment variables win over the key file.
 TalonKeys.apply()
+// Any command, not only the TUI, must start on the default model: without a config the picker can land on a model that
+// costs 8x as much. Only once there's a key, so a first run still goes through setup.
+if (TalonKeys.openaiKey()) TalonKeys.ensureConfig()
 
 ensurePluginRuntime()
 
