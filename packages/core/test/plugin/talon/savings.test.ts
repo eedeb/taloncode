@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { Jev } from "@opencode/core/plugin/talon/jev"
 import { PromptTrim } from "@opencode/core/plugin/talon/prompt-trim"
 import { TalonHistory } from "@opencode/core/plugin/talon/history"
@@ -44,7 +47,15 @@ const jev =
     return { answers: { ...full, ...answers }, ms: 5 }
   }
 
+let stateDir = ""
+beforeEach(() => {
+  stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "talon-state-"))
+  process.env.TALON_STATE_DIR = stateDir
+})
+
 afterEach(() => {
+  fs.rmSync(stateDir, { recursive: true, force: true })
+  delete process.env.TALON_STATE_DIR
   TalonSavings.reset()
   delete process.env.TALON_EFFORT
   delete process.env.TALON_PRUNE
@@ -113,24 +124,31 @@ describe("TalonSavings.rewrite", () => {
     expect(out.report.stubbedOutputs).toBe(0)
   })
 
-  test("effort follows difficulty on openai, and never overrides the user", async () => {
+  test("effort is off unless asked for", async () => {
+    const out = await TalonSavings.rewrite(base(), jev({ effort: { choice: "hard" } }))
+    expect(out.effort).toBeUndefined()
+  })
+
+  test("effort follows difficulty on openai when switched on, and never overrides the user", async () => {
+    process.env.TALON_EFFORT = "on"
     const hard = await TalonSavings.rewrite(base(), jev({ effort: { choice: "hard" } }))
     expect(hard.effort).toBe("high")
-    TalonSavings.reset()
+    TalonSavings.forget()
     const easy = await TalonSavings.rewrite(base(), jev({ effort: { choice: "simple" } }))
     expect(easy.effort).toBe("low")
-    TalonSavings.reset()
+    TalonSavings.forget()
     expect((await TalonSavings.rewrite(base({ variant: "xhigh" }), jev({ effort: { choice: "simple" } }))).effort).toBeUndefined()
-    TalonSavings.reset()
+    TalonSavings.forget()
     expect((await TalonSavings.rewrite(base({ effortSet: true }), jev({ effort: { choice: "simple" } }))).effort).toBeUndefined()
-    TalonSavings.reset()
+    TalonSavings.forget()
     expect((await TalonSavings.rewrite(base({ provider: "anthropic" }), jev({ effort: { choice: "simple" } }))).effort).toBeUndefined()
-    TalonSavings.reset()
-    process.env.TALON_EFFORT = "off"
+    TalonSavings.forget()
+    delete process.env.TALON_EFFORT
     expect((await TalonSavings.rewrite(base(), jev({ effort: { choice: "simple" } }))).effort).toBeUndefined()
   })
 
   test("a greeting skips Jev entirely and runs at low effort", async () => {
+    process.env.TALON_EFFORT = "on"
     const calls = { n: 0 }
     const out = await TalonSavings.rewrite(base({ messages: [user("thanks!")] }), jev({}, calls))
     expect(calls.n).toBe(0)
@@ -148,5 +166,58 @@ describe("TalonSavings.rewrite", () => {
     await TalonSavings.rewrite(base({ sessionID: "ses_a" }), jev({ sk_0: { noul: 0.9 } }))
     const other = await TalonSavings.rewrite(base({ sessionID: "ses_b" }), jev({}))
     expect(PromptTrim.skills(other.system[0]!)[0]!.description.endsWith("…")).toBe(true)
+  })
+
+  describe("cache freeze", () => {
+    const T0 = 1_000_000
+    const turn2 = [...longHistory, { role: "assistant", content: [{ type: "text", text: "done" }] }, user("now add a test for it")] as TalonHistory.Message[]
+
+    test("plans on the first request, then freezes: later turns send the same prompt and don't call Jev", async () => {
+      const calls = { n: 0 }
+      const first = await TalonSavings.rewrite(base({ now: T0 }), jev({}, calls))
+      expect(calls.n).toBe(1)
+      // A different question that Jev would answer differently: still the same system prompt, no new call.
+      const second = await TalonSavings.rewrite(base({ messages: turn2, now: T0 + 60_000 }), jev({ sk_0: { noul: 0.99 }, sig_0: { noul: 0.99 } }, calls))
+      expect(calls.n).toBe(1)
+      expect(second.system).toEqual(first.system)
+    })
+
+    test("applies the stored stubs unchanged while hot", async () => {
+      const first = await TalonSavings.rewrite(base({ now: T0 }), jev({}))
+      const second = await TalonSavings.rewrite(base({ messages: turn2, now: T0 + 1000 }), jev({}))
+      expect(second.report.stubbedOutputs).toBeGreaterThanOrEqual(first.report.stubbedOutputs)
+    })
+
+    test("re-plans after an idle gap longer than the cache lives", async () => {
+      const calls = { n: 0 }
+      await TalonSavings.rewrite(base({ now: T0 }), jev({}, calls))
+      await TalonSavings.rewrite(base({ messages: turn2, now: T0 + TalonSavings.COLD_AFTER_MS - 1000 }), jev({}, calls))
+      expect(calls.n).toBe(1)
+      await TalonSavings.rewrite(base({ messages: [...turn2, user("and one more")], now: T0 + 2 * TalonSavings.COLD_AFTER_MS }), jev({}, calls))
+      expect(calls.n).toBe(2)
+    })
+
+    test("a plan can shrink again after going cold: it replaces the old one", async () => {
+      const wide = await TalonSavings.rewrite(base({ now: T0 }), jev({ sig_0: { noul: 0.99 } }))
+      const narrow = await TalonSavings.rewrite(base({ messages: turn2, now: T0 + 2 * TalonSavings.COLD_AFTER_MS }), jev({}))
+      expect(narrow.system[0]!.length).toBeLessThanOrEqual(wide.system[0]!.length)
+    })
+
+    test("a greeting that Jev skipped doesn't freeze the session: the next real message plans", async () => {
+      const calls = { n: 0 }
+      await TalonSavings.rewrite(base({ messages: [user("hi")], now: T0 }), jev({}, calls))
+      expect(calls.n).toBe(0)
+      await TalonSavings.rewrite(base({ now: T0 + 5000 }), jev({}, calls))
+      expect(calls.n).toBe(1)
+    })
+
+    test("the plan survives a restart: a new process doesn't plan again and sends the same prompt", async () => {
+      const calls = { n: 0 }
+      const first = await TalonSavings.rewrite(base({ now: T0 }), jev({}, calls))
+      TalonSavings.reset() // what a restart does: memory gone, disk stays
+      const second = await TalonSavings.rewrite(base({ messages: turn2, now: T0 + 30_000 }), jev({}, calls))
+      expect(calls.n).toBe(1)
+      expect(second.system).toEqual(first.system)
+    })
   })
 })

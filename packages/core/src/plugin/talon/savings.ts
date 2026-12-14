@@ -25,18 +25,25 @@ import { TalonRoute } from "./route.js"
  *     unless Jev says the current request still needs it. Big scripts the model wrote are stubbed the same way.
  *  4. Effort: Jev rates how demanding the request is; easy ones run at low reasoning effort, hard ones at high.
  *
- * Everything that changes the prompt prefix only ever moves one way during a session (a skill or signature kept stays
- * kept, a stub stays a stub) and old outputs are stubbed in batches, so the provider's prompt cache keeps working
- * between cuts. Without a Jev key, or when Jev doesn't answer, nothing is withheld: only the plain skill clipping runs.
+ * The prompt cache decides when any of this may change. Cached input is 20x cheaper than fresh input, and changing
+ * anything near the front of a request (the system prompt, the reasoning effort, an old tool output) makes the provider
+ * re-read everything after it at the cache-write price. Measured on a real session, re-planning every turn cost more
+ * than it saved. So a session is planned once, when its cache is cold: on its first request, and again after an idle
+ * gap longer than the cache lives. In between, the decisions are frozen and every request is byte-identical to the
+ * last up to the new messages. Without a Jev key, or when Jev doesn't answer, nothing is withheld: only the plain
+ * skill clipping runs.
  *
- * Switch it off with TALON_SAVINGS=off. Individual parts: TALON_EFFORT=off, TALON_PRUNE=off.
+ * Switch it off with TALON_SAVINGS=off. Individual parts: TALON_PRUNE=off; TALON_EFFORT=on turns the effort rating on
+ * (off by default: the output it saves is a rounding error next to a cache miss).
  */
 
 export const SKILL_CLIP = 120
 /** Signatures that are always kept in full: the everyday file and shell tools. */
 export const CORE = new Set(["read", "shell", "patch", "edit", "write", "grep", "glob", "bash", "apply_patch"])
-/** Old outputs and inputs are only cut once this many characters are waiting, so the cache moves in batches. */
-export const PRUNE_TRIGGER = 20_000
+/** Old outputs and inputs are only asked about once this many characters are waiting. */
+export const PRUNE_TRIGGER = 8_000
+/** A session's cache is treated as cold after this long without a request (the provider keeps it about 30 minutes). */
+export const COLD_AFTER_MS = 25 * 60_000
 /** A kept output is asked about again after this many user turns. */
 export const REVIEW_AFTER = 6
 const MAX_SESSIONS = 100
@@ -50,9 +57,65 @@ interface State {
   readonly reviewed: Map<string, number>
   routeKey?: string
   difficulty?: TalonRoute.Difficulty
+  /** Jev has answered for this session at least once. */
+  planned: boolean
+  lastAt?: number
 }
 
 const states = new Map<string, State>()
+
+// A session's plan is kept on disk too: `taloncode run -c`, a restarted server or a crash must not forget it, because a
+// forgotten plan means a different prompt, which means a cache miss over the whole conversation.
+const stateDir = () => process.env.TALON_STATE_DIR ?? path.join(Path.data, "savings-state")
+const stateFile = (sessionID: string) => path.join(stateDir(), `${sessionID.replace(/[^\w.-]/g, "_")}.json`)
+const STATE_KEEP_MS = 30 * 24 * 3600_000
+
+function load(sessionID: string): State | undefined {
+  try {
+    const raw = JSON.parse(fs.readFileSync(stateFile(sessionID), "utf8"))
+    return {
+      skillsFull: new Set(raw.skillsFull),
+      sigKeep: new Set(raw.sigKeep),
+      sigDecided: !!raw.sigDecided,
+      stubOut: new Set(raw.stubOut),
+      stubIn: new Set(raw.stubIn),
+      reviewed: new Map(raw.reviewed),
+      planned: !!raw.planned,
+      routeKey: raw.routeKey,
+      difficulty: raw.difficulty,
+      lastAt: raw.lastAt,
+    }
+  } catch {
+    return undefined
+  }
+}
+
+function save(sessionID: string, state: State) {
+  try {
+    fs.mkdirSync(stateDir(), { recursive: true })
+    const data = {
+      ...state,
+      skillsFull: [...state.skillsFull],
+      sigKeep: [...state.sigKeep],
+      stubOut: [...state.stubOut],
+      stubIn: [...state.stubIn],
+      reviewed: [...state.reviewed],
+    }
+    const file = stateFile(sessionID)
+    fs.writeFileSync(file + ".tmp", JSON.stringify(data))
+    fs.renameSync(file + ".tmp", file)
+  } catch {}
+}
+
+function sweep() {
+  try {
+    const cutoff = Date.now() - STATE_KEEP_MS
+    for (const name of fs.readdirSync(stateDir())) {
+      const file = path.join(stateDir(), name)
+      if (fs.statSync(file).mtimeMs < cutoff) fs.unlinkSync(file)
+    }
+  } catch {}
+}
 
 function stateFor(sessionID: string): State {
   const existing = states.get(sessionID)
@@ -62,20 +125,31 @@ function stateFor(sessionID: string): State {
     states.set(sessionID, existing)
     return existing
   }
-  const fresh: State = {
+  const fresh: State = load(sessionID) ?? {
     skillsFull: new Set(),
     sigKeep: new Set(),
     sigDecided: false,
     stubOut: new Set(),
     stubIn: new Set(),
     reviewed: new Map(),
+    planned: false,
   }
   states.set(sessionID, fresh)
   if (states.size > MAX_SESSIONS) states.delete(states.keys().next().value!)
+  if (!fresh.planned) sweep()
   return fresh
 }
 
+/** Forgets what is in memory (what a restart does); the saved plans stay on disk. */
 export const reset = () => states.clear()
+
+/** Forgets every plan, in memory and on disk. */
+export function forget() {
+  states.clear()
+  try {
+    fs.rmSync(stateDir(), { recursive: true, force: true })
+  } catch {}
+}
 
 const off = (name: string) => process.env[name] === "off"
 
@@ -142,6 +216,8 @@ export interface Request {
   readonly variant?: string
   readonly provider: string
   readonly effortSet: boolean
+  /** For tests: the current time in milliseconds. */
+  readonly now?: number
 }
 
 export async function rewrite(request: Request, ask: typeof Jev.ask = Jev.ask): Promise<Rewrite> {
@@ -151,13 +227,17 @@ export async function rewrite(request: Request, ask: typeof Jev.ask = Jev.ask): 
   const latestIndex = messages.findLastIndex((m) => m.role === "user" && messageText(m) !== "")
   const latest = latestIndex === -1 ? "" : messageText(messages[latestIndex]!)
   const key = `${turn}:${latest.length}:${latest.slice(0, 80)}`
+  const now = request.now ?? Date.now()
+  const cold = state.lastAt === undefined || now - state.lastAt > COLD_AFTER_MS
+  state.lastAt = now
   let jev: Rewrite["report"]["jev"]
 
-  if (latest && key !== state.routeKey) {
+  // Plan only while the cache is cold (or Jev hasn't been heard from yet): then a changed prefix costs nothing extra.
+  if (latest && key !== state.routeKey && (cold || !state.planned)) {
     state.routeKey = key
     const joined = request.system.join("\n")
-    const skills = PromptTrim.skills(joined).filter((s) => !state.skillsFull.has(s.id))
-    const signatures = PromptTrim.signatures(joined).filter((s) => !CORE.has(s.id) && !state.sigKeep.has(s.id))
+    const skills = PromptTrim.skills(joined)
+    const signatures = PromptTrim.signatures(joined).filter((s) => !CORE.has(s.id))
 
     // Old outputs and big inputs are cut in batches: only when enough is waiting.
     const aged = (id: string) => {
@@ -190,7 +270,11 @@ export async function rewrite(request: Request, ask: typeof Jev.ask = Jev.ask): 
       )
       jev = { ms: decision.ms, questions: decision.questions, error: decision.error }
       if (!decision.error) {
+        state.planned = true
         if (decision.difficulty) state.difficulty = decision.difficulty
+        // A fresh plan replaces the old one: the cache is cold, so shrinking again is free.
+        state.skillsFull.clear()
+        state.sigKeep.clear()
         decision.skills.forEach((id) => state.skillsFull.add(id))
         // Only once Jev has answered: with no answer every signature stays.
         decision.signatures.forEach((id) => state.sigKeep.add(id))
@@ -220,8 +304,9 @@ export async function rewrite(request: Request, ask: typeof Jev.ask = Jev.ask): 
     return next
   })
   const applied = TalonHistory.apply(messages, state.stubOut, state.stubIn)
+  save(request.sessionID, state)
   const effort =
-    off("TALON_EFFORT") || request.provider !== "openai" || request.effortSet || (request.variant && request.variant !== "default")
+    process.env.TALON_EFFORT !== "on" || request.provider !== "openai" || request.effortSet || (request.variant && request.variant !== "default")
       ? undefined
       : state.difficulty
         ? TalonRoute.EFFORT[state.difficulty]

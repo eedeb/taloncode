@@ -61,15 +61,22 @@ a fraction of a cent) answers yes/no questions about the turn, and Talon Code se
 |---|---|
 | **Skills** | Every skill's description is clipped to a line; the ones Jev thinks the conversation could use keep their full text. The `skill` tool still loads any skill in full. |
 | **Tool signatures** | Tools Jev says aren't needed (image and video generation, session tools…) shrink to a one-line entry. `search` brings the full signature back when the model wants it. The everyday tools (`read`, `shell`, `patch`) are always whole. |
-| **Old tool outputs** | Once a turn is two turns old, a big file read or command output becomes a one-line stub, unless Jev says the current request still needs it. Big scripts the model wrote are stubbed too. The model just runs the tool again if it needs one. Your stored session is never edited, only what's sent. |
-| **Reasoning effort** | Jev rates how demanding the request is. Easy ones (a rename, "thanks") run at low effort, hard ones at high, the rest at the model's default. A model or effort you pick yourself always wins. |
+| **Old tool outputs** | When a session is planned, big file reads and command outputs from earlier turns become a one-line stub, unless Jev says the conversation still needs them. Big scripts the model wrote are stubbed too. The model just runs the tool again if it needs one. Your stored session is never edited, only what's sent. |
+| **Reasoning effort** | Off by default. `TALON_EFFORT=on` lets Jev rate how demanding the first request is and run easy ones at low effort and hard ones at high. A model or effort you pick yourself always wins. |
 
-Two rules keep it safe and cheap:
+How it stays cheap with OpenAI's prompt cache (cached input costs 5% of fresh input on `gpt-6.1-terra`):
 
-- **Leaning wide.** Keeping something that wasn't needed costs a few hundred tokens; dropping something that was needed costs
-  a wrong answer. Jev's thresholds are set well under 50%, and anything it doesn't answer is kept.
-- **Cache-friendly.** A skill or signature that's been kept stays kept, a stub stays a stub, and old outputs are cut in
-  batches (once about 20k characters are waiting), so OpenAI's prompt cache keeps working between cuts.
+- **Plan when the cache is cold.** Changing anything near the front of a request (the system prompt, the reasoning
+  effort, an old tool output) makes OpenAI re-read everything after it at full price. So a session is planned once, on its
+  first request, and again only after it has sat idle long enough for the cache to expire. In between, every request is
+  identical to the last one plus the new messages. The plan is saved to disk per session, so `taloncode run -c` or a
+  restart doesn't change it.
+- **Leaning wide.** Keeping something that wasn't needed costs a few hundred tokens; dropping something that was needed
+  costs a wrong answer. Jev's thresholds are set well under 50%, and anything it doesn't answer is kept.
+
+Measured with `bench/` on a real three-turn task: re-planning every turn dropped the cache hit rate from 85% to 58% and
+made the run cost *more* than no savings at all; planning once brought it back to 82% and 9% under plain OpenCode. The
+savings are mostly the cheaper first write of a session; once the cache is hot, a smaller prompt saves very little.
 
 If Jev is slow (over 3 s), down, or has no key, nothing is withheld: Talon Code behaves like plain OpenCode, plus the
 skill clipping.
@@ -81,7 +88,7 @@ taloncode savings --json
 
 Every request appends one line to `~/.local/share/taloncode/savings.jsonl` (sizes and counts only, never any content).
 
-Switches: `TALON_SAVINGS=off` (all of it), `TALON_PRUNE=off` (old outputs), `TALON_EFFORT=off` (effort), `TALON_JEV=off`
+Switches: `TALON_SAVINGS=off` (all of it), `TALON_PRUNE=off` (old outputs), `TALON_EFFORT=on` (effort rating), `TALON_JEV=off`
 (no Jev calls). Set `JEV_URL` or `JEV_MODEL` to point at a gateway or another Jev version.
 
 ## Everyday use
