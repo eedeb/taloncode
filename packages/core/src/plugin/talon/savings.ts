@@ -33,6 +33,10 @@ import { TalonRoute } from "./route.js"
  * last up to the new messages. Without a Jev key, or when Jev doesn't answer, nothing is withheld: only the plain
  * skill clipping runs.
  *
+ * Lean is the default: every non-core signature and every skill shrinks to a line at plan time with no question asked,
+ * because `search` and `skill` bring any of them back at the end of a request, where it costs nothing in cache terms (the
+ * same trick FreeClaw plays with allowed_tools). TALON_LEAN=off has Jev pick which ones keep their full text instead.
+ *
  * Switch it off with TALON_SAVINGS=off. Individual parts: TALON_PRUNE=off; TALON_EFFORT=on turns the effort rating on
  * (off by default: the output it saves is a rounding error next to a cache miss).
  */
@@ -42,8 +46,13 @@ export const SKILL_CLIP = 120
 export const CORE = new Set(["read", "shell", "patch", "edit", "write", "grep", "glob", "bash", "apply_patch"])
 /** Old outputs and inputs are only asked about once this many characters are waiting. */
 export const PRUNE_TRIGGER = 8_000
-/** A session's cache is treated as cold after this long without a request (the provider keeps it about 30 minutes). */
-export const COLD_AFTER_MS = 25 * 60_000
+/**
+ * A session's cache is treated as cold after this long without a request. OpenAI drops an idle prompt cache within an
+ * hour at the latest, so past this a changed prefix costs nothing extra; before it, a re-plan could be a false alarm.
+ * (FreeClaw's meter uses the same one-hour warm window.)
+ */
+export const COLD_AFTER_MS = 60 * 60_000
+const DATE_LINE = /Today's date: [^\n]+/
 /** A kept output is asked about again after this many user turns. */
 export const REVIEW_AFTER = 6
 const MAX_SESSIONS = 100
@@ -60,6 +69,8 @@ interface State {
   /** Jev has answered for this session at least once. */
   planned: boolean
   lastAt?: number
+  /** The "Today's date" line as of the last plan: the date is in the head of the prompt and must not roll over mid-session. */
+  dateLine?: string
 }
 
 const states = new Map<string, State>()
@@ -84,6 +95,7 @@ function load(sessionID: string): State | undefined {
       routeKey: raw.routeKey,
       difficulty: raw.difficulty,
       lastAt: raw.lastAt,
+      dateLine: raw.dateLine,
     }
   } catch {
     return undefined
@@ -236,8 +248,18 @@ export async function rewrite(request: Request, ask: typeof Jev.ask = Jev.ask): 
   if (latest && key !== state.routeKey && (cold || !state.planned)) {
     state.routeKey = key
     const joined = request.system.join("\n")
-    const skills = PromptTrim.skills(joined)
-    const signatures = PromptTrim.signatures(joined).filter((s) => !CORE.has(s.id))
+    // Lean: ask nothing about skills and signatures. They all shrink to a line, and the model pulls any it needs back in
+    // through `skill` and `search`, whose answers land at the end of the request and leave the cached prefix alone.
+    const lean = process.env.TALON_LEAN !== "off"
+    const skills = lean ? [] : PromptTrim.skills(joined)
+    const signatures = lean ? [] : PromptTrim.signatures(joined).filter((s) => !CORE.has(s.id))
+    state.dateLine = joined.match(DATE_LINE)?.[0]
+    if (lean) {
+      state.skillsFull.clear()
+      state.sigKeep.clear()
+      if (PromptTrim.signatures(joined).length > 0) state.sigDecided = true
+      state.planned = true
+    }
 
     // Old outputs and big inputs are cut in batches: only when enough is waiting.
     const aged = (id: string) => {
@@ -251,9 +273,10 @@ export async function rewrite(request: Request, ask: typeof Jev.ask = Jev.ask): 
     const waiting = outputs.reduce((n, o) => n + o.chars, 0) + inputs.reduce((n, i) => n + i.chars, 0)
     const askOutputs = waiting >= PRUNE_TRIGGER ? outputs : []
 
+    const needJev = !lean || askOutputs.length > 0 || process.env.TALON_EFFORT === "on"
     if (TalonRoute.isTiny(latest)) {
       state.difficulty = "trivial"
-    } else if (Jev.enabled() || ask !== Jev.ask) {
+    } else if (needJev && (Jev.enabled() || ask !== Jev.ask)) {
       const decision = await TalonRoute.decide(
         {
           request: latest,
@@ -292,7 +315,8 @@ export async function rewrite(request: Request, ask: typeof Jev.ask = Jev.ask): 
   // Apply what the session has decided so far.
   const systemBefore = request.system.reduce((n, text) => n + text.length, 0)
   const system = request.system.map((text) => {
-    let next = PromptTrim.clipSkills(text, state.skillsFull, SKILL_CLIP)
+    let next = state.dateLine ? text.replace(DATE_LINE, () => state.dateLine!) : text
+    next = PromptTrim.clipSkills(next, state.skillsFull, SKILL_CLIP)
     if (state.sigDecided) {
       const drop = new Set(
         PromptTrim.signatures(next)

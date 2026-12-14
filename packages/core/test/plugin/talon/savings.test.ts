@@ -51,6 +51,7 @@ let stateDir = ""
 beforeEach(() => {
   stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "talon-state-"))
   process.env.TALON_STATE_DIR = stateDir
+  process.env.TALON_LEAN = "off"
 })
 
 afterEach(() => {
@@ -59,6 +60,7 @@ afterEach(() => {
   TalonSavings.reset()
   delete process.env.TALON_EFFORT
   delete process.env.TALON_PRUNE
+  delete process.env.TALON_LEAN
 })
 
 describe("TalonSavings.rewrite", () => {
@@ -218,6 +220,33 @@ describe("TalonSavings.rewrite", () => {
       const second = await TalonSavings.rewrite(base({ messages: turn2, now: T0 + 30_000 }), jev({}, calls))
       expect(calls.n).toBe(1)
       expect(second.system).toEqual(first.system)
+    })
+
+    test("the date line is frozen for the session: a rollover at midnight doesn't change the prefix", async () => {
+      const dated = (day: string) => [SYSTEM.replace(/Today's date: [^\n]+/, `Today's date: ${day}`)]
+      const withDate = SYSTEM.includes("Today's date:") ? SYSTEM : SYSTEM + "\n\nToday's date: Mon Dec 14 2026\n"
+      const day = (d: string) => [withDate.replace(/Today's date: [^\n]+/, `Today's date: ${d}`)]
+      void dated
+      const first = await TalonSavings.rewrite(base({ system: day("Mon Dec 14 2026"), now: T0 }), jev({}))
+      const next = await TalonSavings.rewrite(base({ system: day("Tue Dec 15 2026"), messages: turn2, now: T0 + 60_000 }), jev({}))
+      expect(next.system).toEqual(first.system)
+      expect(next.system[0]).toContain("Mon Dec 14 2026")
+      // After going cold the date moves on with the new plan.
+      const later = await TalonSavings.rewrite(base({ system: day("Tue Dec 15 2026"), messages: turn2, now: T0 + 2 * TalonSavings.COLD_AFTER_MS }), jev({}))
+      expect(later.system[0]).toContain("Tue Dec 15 2026")
+    })
+  })
+
+  describe("lean mode", () => {
+    test("shrinks every non-core signature and clips every skill without asking Jev", async () => {
+      process.env.TALON_LEAN = "on"
+      const calls = { n: 0 }
+      const out = await TalonSavings.rewrite(base({ messages: [user("please add a parser test")] }), jev({}, calls))
+      expect(calls.n).toBe(0)
+      expect(out.system[0]!.length).toBeLessThan(SYSTEM.length)
+      expect(out.system[0]).toContain("- tools.read({")
+      expect(out.system[0]).not.toContain("- tools.generate_image({")
+      expect(PromptTrim.skills(out.system[0]!).every((s) => s.description.length <= TalonSavings.SKILL_CLIP + 1)).toBe(true)
     })
   })
 })
