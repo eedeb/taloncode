@@ -11,6 +11,7 @@ import { Updater } from "./services/updater"
 import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_LOCAL, OPENCODE_VERSION } from "./version"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
+import { TalonKeys } from "@opencode/util/talon-keys"
 import { AppProcess } from "@opencode/util/process"
 import { Config } from "./config"
 import { Npm } from "@opencode/util/npm"
@@ -34,6 +35,10 @@ process.env.no_proxy = noProxy
 
 // The pane's OSC 7577 program resume token must not reach any child: the service, shells or session environments.
 delete process.env.OSC7577_TOKEN
+
+// Talon Code: the stored OpenAI and Jev keys go into the environment before anything else starts, so the provider, the
+// background service and every child process see them. Real environment variables win over the key file.
+TalonKeys.apply()
 
 ensurePluginRuntime()
 
@@ -97,6 +102,8 @@ const Handlers = Runtime.handlers(Commands, {
   },
   pair: () => import("./commands/handlers/pair"),
   reload: () => import("./commands/handlers/reload"),
+  setup: () => import("./commands/handlers/setup"),
+  savings: () => import("./commands/handlers/savings"),
   session: {
     list: () => import("./commands/handlers/session/list"),
     delete: () => import("./commands/handlers/session/delete"),

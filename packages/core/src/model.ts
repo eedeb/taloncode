@@ -389,8 +389,11 @@ const layer = Layer.effect(
             model.capabilities.input.some((item) => item.startsWith("text")) &&
             model.capabilities.output.some((item) => item.startsWith("text")),
         )
+        // Specialised variants (healthcare, cyber) are gated, so a normal key can't use them for titles and summaries.
+        const general = models.filter((model) => !/healthcare|cyber/i.test(model.id))
         return ["gpt-luna", "gemini-flash-lite", "gemini-flash", "claude-haiku"].flatMap(
-          (family) => models.find((model) => model.family === family) ?? [],
+          (family) =>
+            general.filter((model) => model.family === family).toSorted((a, b) => a.id.length - b.id.length)[0] ?? [],
         )[0]
       }),
     })

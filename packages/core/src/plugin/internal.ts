@@ -135,6 +135,7 @@ import { OptimizePlugin } from "./optimize.js"
 import { VcsGitPlugin } from "./vcs/git.js"
 import { VerbosityPlugin } from "./verbosity.js"
 import { WarmingPlugin } from "./warming.js"
+import { TalonSavings } from "./talon/savings.js"
 import { WellKnownPlugin } from "../wellknown/plugin.js"
 
 const nodes = [
@@ -267,6 +268,8 @@ const pre = [
   WebSearchTool.Plugin,
   WriteTool.Plugin,
   WarmingPlugin.Plugin,
+  // Talon Code: Jev-driven token savings. Last, so it sees the prompt every other plugin has built.
+  TalonSavings.Plugin,
 ] as const satisfies readonly InternalPlugin[]
 
 const post = [

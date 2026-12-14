@@ -10,6 +10,7 @@ import { ServiceConfig } from "../../services/service-config"
 import { Updater } from "../../services/updater"
 import { UpdatePreflight } from "../../services/update-preflight"
 import { Npm } from "@opencode/util/npm"
+import { TalonKeys } from "@opencode/util/talon-keys"
 import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_HIGHLIGHTS, OPENCODE_VERSION } from "../../version"
 import { Env } from "../../env"
 import { Service } from "@opencode/client/effect/service"
@@ -19,6 +20,20 @@ import { errorMessage } from "../../util/error"
 
 export default Runtime.handler(Commands, (input) =>
   Effect.gen(function* () {
+    // Talon Code needs an OpenAI key. On a first run, ask for the keys before anything else starts.
+    if (!TalonKeys.configured().openai) {
+      if (!(process.stdin.isTTY && process.stdout.isTTY)) {
+        process.stderr.write("No OpenAI key yet. Run `taloncode setup` in a terminal first.\n")
+        process.exitCode = 1
+        return
+      }
+      const { run } = yield* Effect.promise(() => import("../../talon/setup"))
+      if (!(yield* Effect.promise(() => run({ firstRun: true })))) {
+        process.exitCode = 1
+        return
+      }
+    }
+    TalonKeys.ensureConfig()
     const requestedDirectory = Option.getOrUndefined(input.directory)
     const requestedServer = Option.getOrUndefined(input.server)
     if (requestedDirectory !== undefined) {

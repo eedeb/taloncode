@@ -9,6 +9,7 @@ import { resolveThemeColors } from "./resolve"
 import { DEFAULT_THEMES, type Theme, type ThemeV1Json } from "./v1"
 import opencodeClassic from "./assets/v2/opencode-classic.json" with { type: "json" }
 import opencode from "./assets/v2/opencode.json" with { type: "json" }
+import talon from "./assets/v2/talon.json" with { type: "json" }
 
 export { DEFAULT_THEMES, type Theme, type ThemeV1Json } from "./v1"
 
@@ -24,8 +25,15 @@ type BothModes = ThemeDocument & {
 }
 let opencodeTheme: BothModes | undefined
 let opencodeClassicTheme: BothModes | undefined
+let talonTheme: BothModes | undefined
 
-/** The default "opencode" theme. */
+/** Talon Code's own theme (night and gold; paper and ink in light mode), the default. */
+export function getTalonTheme() {
+  talonTheme ??= parseThemeDocument(talon, "talon") as BothModes
+  return talonTheme
+}
+
+/** The "opencode" theme. */
 export function getOpenCodeTheme() {
   opencodeTheme ??= parseThemeDocument(opencode, "opencode") as BothModes
   return opencodeTheme
@@ -41,13 +49,14 @@ function listThemes(): Record<string, ThemeDocumentSource> {
   // Priority: defaults < custom files < generated system.
   const themes: Record<string, ThemeDocumentSource> = {
     ...DEFAULT_THEMES,
+    talon: getTalonTheme(),
     opencode: getOpenCodeTheme(),
     "opencode-classic": getOpenCodeClassicTheme(),
     ...customThemes,
   }
   return {
     ...themes,
-    system: systemTheme ?? themes.system ?? themes.opencode,
+    system: systemTheme ?? themes.system ?? themes.talon,
   }
 }
 
