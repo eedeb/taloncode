@@ -79,6 +79,22 @@ Bun.serve({
       body.prompt_cache_key = `bench-${label}`
       sendText = JSON.stringify(body)
     }
+    // The production meter moves the system message's live block (plan, clock) to the end of the request, so a plan tick
+    // doesn't rewrite the whole conversation (FreeBusiness meter/proxy.py: _move_live_context). Mirror it for FreeClaw runs.
+    const LIVE = "\n\n--- live context (refreshed every turn) ---\n"
+    if (process.env.BENCH_MOVE_LIVE !== "off" && Array.isArray(body.input) && body.input.length > 1) {
+      const head = body.input[0]
+      const txt = typeof head?.content === "string" ? head.content : Array.isArray(head?.content) ? head.content[0]?.text : undefined
+      if ((head?.role === "system" || head?.role === "developer") && typeof txt === "string" && txt.includes(LIVE)) {
+        const i = txt.indexOf(LIVE)
+        const stable = txt.slice(0, i), live = txt.slice(i + LIVE.length)
+        if (live.trim()) {
+          const first = Array.isArray(head.content) ? { ...head, content: [{ ...head.content[0], text: stable }] } : { ...head, content: stable }
+          body.input = [first, ...body.input.slice(1), { role: head.role, content: LIVE.trim() + "\n" + live }]
+          sendText = JSON.stringify(body)
+        }
+      }
+    }
     const model: string = body.model
     const key = `${label}/${body.prompt_cache_key ?? ""}/${model}`
     // Fingerprint the prompt as an ordered list: tools, then every input item. The first index that differs from the
