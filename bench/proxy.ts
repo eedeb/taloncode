@@ -73,6 +73,12 @@ Bun.serve({
 
     if (!text.trim()) return Response.json({ ok: true }) // probe
     const body = JSON.parse(text)
+    // Production adds a cache key itself (the meter's prompt_cache_key); an agent run without one is not representative.
+    let sendText = text
+    if (!body.prompt_cache_key && process.env.BENCH_CACHE_KEY !== "off") {
+      body.prompt_cache_key = `bench-${label}`
+      sendText = JSON.stringify(body)
+    }
     const model: string = body.model
     const key = `${label}/${body.prompt_cache_key ?? ""}/${model}`
     // Fingerprint the prompt as an ordered list: tools, then every input item. The first index that differs from the
@@ -89,7 +95,11 @@ Bun.serve({
     headers.set("authorization", `Bearer ${KEY}`)
     headers.set("content-encoding", "identity")
     const t0 = Date.now()
-    const up = await fetch(OPENAI + rest, { method: "POST", headers, body: text })
+    if (process.env.BENCH_DUMP === "on") {
+      fs.mkdirSync(path.join(OUT, label, "bodies"), { recursive: true })
+      fs.writeFileSync(path.join(OUT, label, "bodies", `${String(n).padStart(3, "0")}.json`), sendText)
+    }
+    const up = await fetch(OPENAI + rest, { method: "POST", headers, body: sendText })
     if (!up.ok || !up.body) {
       const err = await up.text()
       log(label, { kind: "openai", n, model, status: up.status, error: err.slice(0, 300) })
@@ -127,7 +137,7 @@ Bun.serve({
       async pull(ctl) {
         const { done, value } = await reader.read()
         if (done) { finish("end"); ctl.close(); return }
-        tail = (tail + decoder.decode(value, { stream: true })).slice(-20000)
+        tail = (tail + decoder.decode(value, { stream: true })).slice(-3_000_000)
         ctl.enqueue(value)
       },
       cancel(reason) { finish("cancelled"); return reader.cancel(reason) },

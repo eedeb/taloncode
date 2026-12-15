@@ -26,3 +26,12 @@ full price. Index 1 is the reasoning/text settings, index 2 the system prompt, a
 
 Run results live in `bench/out/` (not committed): `<label>/requests.jsonl` and `spend.json`, the running total the proxy
 checks against the cap.
+
+## Comparing with FreeClaw's Developer app
+
+`fc_run.py` runs the same tasks (`tasks.json`) through FreeClaw's own agent and Developer tools, headless, against the same
+proxy: `FC_DIR=<clean hosted checkout> TASK=bug /path/to/venv/bin/python bench/fc_run.py <label>` (and `TASK=bug
+bench/run.sh <label>` for Talon Code; `PROJECT_SRC=` copies a real project in instead of the fixture). The proxy adds a
+`prompt_cache_key` when a request lacks one, as the production meter does, and `BENCH_DUMP=on` saves each request body.
+Use a throwaway venv (wheels only; openai 2.45 and httpx 0.28 to match the live install) and a detached worktree, never the
+live checkout.

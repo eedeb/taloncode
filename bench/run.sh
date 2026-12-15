@@ -6,7 +6,7 @@ label="$1"; shift
 HERE="$(cd "$(dirname "$0")" && pwd)"
 W="${BENCH_WORK:-/var/tmp/cachebench}/$label"
 rm -rf "$W"; mkdir -p "$W/home/config/taloncode" "$W/proj"
-python3 "$HERE/fixture.py" "$W/proj"
+if [ -n "${PROJECT_SRC:-}" ]; then cp -r "$PROJECT_SRC"/. "$W/proj"/; else python3 "$HERE/fixture.py" "$W/proj"; fi
 cat > "$W/proj/bunfig.toml" <<EOF
 preload = ["$HERE/../packages/cli/node_modules/@opentui/solid/scripts/preload.js"]
 EOF
@@ -19,6 +19,12 @@ export OPENAI_API_KEY=sk-bench JEV_API_KEY=bench-jev JEV_URL="http://127.0.0.1:8
 for kv in "$@"; do export "$kv"; done
 cd "$W/proj"
 tc() { systemd-run --scope --quiet -p MemoryMax=1800M -p MemorySwapMax=0 -p CPUQuota=100% timeout 420 bun "$HERE/../packages/cli/src/index.ts" "$@"; }
-tc run --auto "Run python3 tests/test_report.py, find why test_totals fails, and fix it. Be brief." 2>&1 | tail -3
-tc run --auto -c "Print the first 40 lines of data/items.csv, then add a function low_stock(items, n) to inventory/report.py that returns the items with qty below n, and add a test for it. Run the tests. Be brief." 2>&1 | tail -3
-tc run --auto -c "In 3 bullets, what did you change and why?" 2>&1 | tail -6
+export TASK="${TASK:-bug}"
+python3 - "$HERE/tasks.json" > "$W/prompts.txt" <<'PY'
+import json, sys
+for p in json.load(open(sys.argv[1]))[__import__("os").environ["TASK"]]: print(p.replace("{where}", ""))
+PY
+first=1
+while IFS= read -r prompt; do
+  if [ $first = 1 ]; then tc run --auto "$prompt" 2>&1 | tail -2; first=0; else tc run --auto -c "$prompt" 2>&1 | tail -2; fi
+done < "$W/prompts.txt"

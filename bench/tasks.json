@@ -1,0 +1,19 @@
+{
+  "bug": [
+    "{where}Run python3 tests/test_report.py, find why test_totals fails, and fix it. Be brief.",
+    "{where}Print the first 40 lines of data/items.csv, then add a function low_stock(items, n) to inventory/report.py that returns the items with qty below n, and add a test for it. Run the tests. Be brief.",
+    "In 3 bullets, what did you change and why?"
+  ],
+  "rename": [
+    "{where}Fix the failing test, then rename grand_total_cents to total_cents_all everywhere it is used (code, tests, README), and run the tests. Be brief."
+  ],
+  "query": [
+    "{where}Without changing any files: which category has the highest total stock value, and which 3 items have the highest value in it? Answer in two lines."
+  ],
+  "cli": [
+    "{where}Fix the failing test, then make `python3 -m inventory report` print the total per category formatted as dollars, sorted high to low, and add a test for that output. Run the tests. Be brief."
+  ],
+  "shears": [
+    "{where}add shears to my minecraft project to carve pumpkins and collect wool from sheep. Don't commit or push anything."
+  ]
+}
